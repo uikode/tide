@@ -3,13 +3,8 @@
 ## 1.2.0 (2026-06-23)
 
 ### Added
+
 - **`pause()` / `resume()` API** — imperative control over Tide's polling and refresh lifecycle. Call `pause()` before optimistic mutations to prevent background polling from overwriting state, then `resume()` + `await refresh()` after the operation completes.
-
-## 1.2.0 (2026-06-23)
-
-### New Features
-
-- **`pause()` / `resume()` API** — imperative control over Tide's polling and refresh lifecycle. Use `pause()` before optimistic mutations to prevent background polling from overwriting state, then `resume()` + `await refresh()` after the operation completes.
 
 ## 1.1.1 (2026-06-13)
 
