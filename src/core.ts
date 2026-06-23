@@ -43,6 +43,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   let throttleTimer: ReturnType<typeof setTimeout> | null = null
   let stopped = false // set on auth failure — prevents restart
   let lastHash = 0
+  let userPaused = false // set by pause() — prevents polling overwrite during mutations
 
   let currentKey = resolve(opts.key)
   const staleTime = opts.staleTime ?? 30_000
@@ -149,6 +150,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   // --- Layer 3: HTTP SWR fetch ---
   async function refresh(): Promise<void> {
     if (stopped) return
+    if (userPaused) return
     if (opts.enabled?.() === false) return
     controller?.abort()
     controller = new AbortController()
@@ -213,7 +215,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   const wsConnected = hasWs ? useTideWSConnected() : () => false
 
   function startPolling() {
-    if (pollTimer || stopped) return
+    if (pollTimer || stopped || userPaused) return
     pollTimer = setInterval(refresh, pollInterval)
   }
 
@@ -287,6 +289,18 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     if (persist) writeCache(currentKey, next)
   }
 
+  // --- Imperative lifecycle control ---
+  function pause() {
+    userPaused = true
+    stopPolling()
+    controller?.abort()
+  }
+
+  function resume() {
+    userPaused = false
+    refresh()
+  }
+
   // --- Prefetch registry ---
   registerPrefetch(currentKey, () => { refresh() })
 
@@ -298,6 +312,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     error,
     refresh,
     mutate,
+    pause,
+    resume,
     prefetch: () => refresh(),
   }
 }

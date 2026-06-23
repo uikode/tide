@@ -77,6 +77,10 @@ export interface TideResult<T> {
   refresh: () => Promise<void>
   /** Optimistic update — reverts on next fetch if server disagrees */
   mutate: (fn: (prev: T | null) => T) => void
+  /** Pause polling and abort inflight requests — prevents overwrite during mutations */
+  pause: () => void
+  /** Resume polling and trigger a fresh fetch — use await refresh() to wait */
+  resume: () => void
   /** Warm cache without rendering (for hover prefetch) */
   prefetch: () => void
 }
