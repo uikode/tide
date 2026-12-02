@@ -1,6 +1,6 @@
 import { createSignal, createEffect, onMount, onCleanup } from "solid-js"
 import type { TideOptions, TideFetcherOptions, TideUrlOptions, TideResult, MaybeReactive } from "./types"
-import { readCache, writeCache } from "./cache"
+import { readCache, writeCache, cacheAge } from "./cache"
 import { deduped, fetchWithRetry, AuthError } from "./retry"
 import { registerPrefetch, unregisterPrefetch } from "./prefetch"
 import { useTideWS, useTideWSConnected } from "./ws"
@@ -44,13 +44,28 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   let stopped = false // set on auth failure — prevents restart
   let lastHash = 0
   let userPaused = false // set by pause() — prevents polling overwrite during mutations
+  let lastFetchAt = 0 // ms of last successful fetch/WS push — drives staleTime rate-limit
+
+  // Tracks if WS has actually pushed valid data. Signal (not let) so the polling
+  // effect re-runs when it flips — allows restart of polling after WS drop (Patch A).
+  const [wsDelivered, setWsDelivered] = createSignal(false)
 
   let currentKey = resolve(opts.key)
   const staleTime = opts.staleTime ?? 30_000
   const cacheTime = opts.cacheTime ?? 300_000
-  const pollInterval = opts.pollInterval ?? 10_000
+  const currentPollInterval = () => resolve(opts.pollInterval ?? 10_000)
+  let activePollMs = 0
   const retries = opts.retries ?? 3
   const persist = opts.persist !== false // default true
+
+  // Load from cache synchronously — instant render if available
+  if (persist) {
+    const cached = readCache<T>(currentKey, cacheTime)
+    if (cached) {
+      setData(() => cached)
+      setLoading(false)
+    }
+  }
 
   // Resolve fetcher: url shorthand → createUrlFetcher, else opts.fetcher
   let currentUrl = "url" in opts && opts.url ? resolve(opts.url!) : null
@@ -70,6 +85,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       setStale(true)
       setLoading(false)
       if (opts.hashCompare) lastHash = contentHash(cached)
+      // Seed staleTime from cache age — fresh cache (within staleTime) skips mount refetch.
+      lastFetchAt = Date.now() - cacheAge(currentKey)
       devLog(currentKey, "CACHE HIT")
     } else {
       devLog(currentKey, "CACHE MISS")
@@ -110,12 +127,11 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
           }
         }
         lastHash = 0 // reset hash for new key identity
+        lastFetchAt = 0 // new key identity — force first fetch regardless of staleTime
         refresh()
       }
     })
   }
-
-  let wsDelivered = false // tracks if WS has actually pushed valid data
 
   // --- Layer 2: WebSocket push ---
   const hasWs = !!(opts.ws || opts.wsPath)
@@ -139,7 +155,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         setData(() => extracted)
         setStale(false)
         setLoading(false)
-        wsDelivered = true
+        setWsDelivered(true)
+        lastFetchAt = Date.now()
         throttledCacheWrite(extracted)
         opts.onSuccess?.(extracted)
         devLog(currentKey, "WS PUSH")
@@ -152,6 +169,12 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     if (stopped) return
     if (userPaused) return
     if (opts.enabled?.() === false) return
+    // staleTime rate-limit: skip revalidation while data is still fresh.
+    // Explicit user refresh() (after mutate) bypasses via a separate force path.
+    if (lastFetchAt > 0 && Date.now() - lastFetchAt < staleTime) {
+      setStale(false)
+      return
+    }
     controller?.abort()
     controller = new AbortController()
     setRefreshing(true)
@@ -168,6 +191,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
 
       // Handle 304 Not Modified (ETag hit)
       if ((fresh as unknown) === NOT_MODIFIED) {
+        lastFetchAt = Date.now()
         setStale(false)
         devLog(currentKey, "304 NOT MODIFIED")
         return
@@ -177,6 +201,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       if (opts.hashCompare) {
         const newHash = contentHash(fresh)
         if (newHash === lastHash) {
+          lastFetchAt = Date.now()
           setStale(false)
           devLog(currentKey, "HASH MATCH — skip update")
           return
@@ -214,9 +239,15 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   // --- Layer 4: Polling fallback (when WS disconnected) ---
   const wsConnected = hasWs ? useTideWSConnected() : () => false
 
-  function startPolling() {
-    if (pollTimer || stopped || userPaused) return
-    pollTimer = setInterval(refresh, pollInterval)
+  function startPolling(intervalMs: number) {
+    if (intervalMs <= 0 || stopped || userPaused) {
+      stopPolling()
+      return
+    }
+    if (pollTimer && activePollMs === intervalMs) return
+    stopPolling()
+    activePollMs = intervalMs
+    pollTimer = setInterval(refresh, intervalMs)
   }
 
   function stopPolling() {
@@ -224,27 +255,41 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       clearInterval(pollTimer)
       pollTimer = null
     }
+    activePollMs = 0
   }
 
+  // Patch A: reset wsDelivered on WS disconnect so polling resumes until a fresh push.
+  let wasConnected = false
   createEffect(() => {
+    const now = wsConnected()
+    if (wasConnected && !now) {
+      setWsDelivered(false)
+    }
+    wasConnected = now
+  })
+
+  createEffect(() => {
+    // Read unconditionally so Solid tracks signals inside a reactive
+    // pollInterval function and re-binds the interval when it changes.
+    const intervalMs = currentPollInterval()
     if (opts.enabled?.() === false) {
       stopPolling()
       return
     }
     if (hasWs) {
-      if (wsConnected() && wsDelivered) {
+      if (wsConnected() && wsDelivered()) {
         // Only stop polling if WS has actually delivered valid data
         stopPolling()
       } else {
-        startPolling()
+        startPolling(intervalMs)
       }
     } else {
-      // No WS configured — always poll
-      startPolling()
+      // No WS configured — poll at the current interval (<= 0 disables)
+      startPolling(intervalMs)
     }
   })
 
-  // --- Layer 5: Visibility management ---
+  // --- Layer 5: Visibility / network management ---
   if (opts.pauseOnHidden !== false) {
     const handleVisibility = () => {
       if (document.hidden) {
@@ -255,12 +300,45 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         if (away > 30_000 && opts.refetchOnFocus !== false) {
           refresh()
         }
-        if (!wsConnected()) startPolling()
+        if (opts.enabled?.() !== false && !(hasWs && wsConnected() && wsDelivered())) startPolling(currentPollInterval())
       }
     }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibility)
       onCleanup(() => document.removeEventListener("visibilitychange", handleVisibility))
+    }
+  }
+
+  // Patch C: refetch when network restored (refetchOnReconnect, default true).
+  if (opts.refetchOnReconnect !== false) {
+    const onOnline = () => {
+      if (typeof document !== "undefined" && document.hidden) return
+      refresh()
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline)
+      onCleanup(() => window.removeEventListener("online", onOnline))
+    }
+  }
+
+  // Patch E: refetch on window focus (debounced ~500ms to avoid double-fetch
+  // when both focus and visibilitychange fire on tab return).
+  if (opts.refetchOnFocus !== false) {
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
+    const onFocus = () => {
+      if (focusTimer) return
+      focusTimer = setTimeout(() => {
+        focusTimer = null
+        if (typeof document !== "undefined" && document.hidden) return
+        refresh()
+      }, 500)
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus)
+      onCleanup(() => {
+        window.removeEventListener("focus", onFocus)
+        if (focusTimer) clearTimeout(focusTimer)
+      })
     }
   }
 
