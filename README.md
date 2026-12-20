@@ -29,7 +29,7 @@ Built for **real-time dashboards** where data arrives via WebSocket. Most data-f
 npm install @uikode/tide
 ```
 
-Peer dependency: `solid-js ^1.9.0`
+Peer dependencies: `solid-js ^2.0.0` and `@solidjs/web ^2.0.0` (Solid 2)
 
 ## Quick Start
 

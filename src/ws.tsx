@@ -1,5 +1,5 @@
-import { createSignal, createContext, useContext, onCleanup, ParentProps } from "solid-js"
-import type { Accessor } from "solid-js"
+import { createSignal, createContext, useContext, onCleanup } from "solid-js"
+import type { Accessor, ParentProps } from "solid-js"
 import type { TideWSConfig, TideProviderProps } from "./types"
 
 interface TideWSState {
@@ -100,7 +100,7 @@ export function TideProvider(props: ParentProps<TideProviderProps>) {
     }
   }
 
-  function disconnect() {
+  function disconnect(updateState = true) {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -114,18 +114,18 @@ export function TideProvider(props: ParentProps<TideProviderProps>) {
       ws.close()
       ws = null
     }
-    setConnected(false)
+    if (updateState) setConnected(false)
   }
 
   // Auto-connect on mount
   if (props.ws?.url) connect()
 
-  onCleanup(disconnect)
+  onCleanup(() => disconnect(false))
 
   return (
-    <TideWSContext.Provider value={{ data, connected }}>
+    <TideWSContext value={{ data, connected }}>
       {props.children}
-    </TideWSContext.Provider>
+    </TideWSContext>
   )
 }
 

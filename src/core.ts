@@ -1,4 +1,4 @@
-import { createSignal, createEffect, onMount, onCleanup } from "solid-js"
+import { createSignal, createEffect, onSettled, onCleanup } from "solid-js"
 import type { TideOptions, TideFetcherOptions, TideUrlOptions, TideResult, MaybeReactive } from "./types"
 import { readCache, writeCache } from "./cache"
 import { deduped, fetchWithRetry, AuthError } from "./retry"
@@ -31,10 +31,10 @@ function getByPath(obj: any, path: string): any {
 export function createTide<T>(opts: TideFetcherOptions<T>): TideResult<T>
 export function createTide<T>(opts: TideUrlOptions<T>): TideResult<T>
 export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
-  const [data, setData] = createSignal<T | null>(null)
-  const [loading, setLoading] = createSignal(true)
-  const [refreshing, setRefreshing] = createSignal(false)
-  const [stale, setStale] = createSignal(false)
+  const [data, setData] = createSignal<T | null>(null, { ownedWrite: true })
+  const [loading, setLoading] = createSignal(true, { ownedWrite: true })
+  const [refreshing, setRefreshing] = createSignal(false, { ownedWrite: true })
+  const [stale, setStale] = createSignal(false, { ownedWrite: true })
   const [error, setError] = createSignal<string | null>(null)
 
   let controller: AbortController | null = null
@@ -77,16 +77,19 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   }
 
   // Trigger background fetch after mount (non-blocking)
-  onMount(() => {
+  onSettled(() => {
     if (opts.enabled?.() === false) return
     refresh()
   })
 
   // --- Reactive key/url tracking ---
   if (typeof opts.key === "function" || ("url" in opts && typeof opts.url === "function")) {
-    createEffect(() => {
-      const newKey = resolve(opts.key)
-      const newUrl = "url" in opts && opts.url ? resolve(opts.url!) : null
+    createEffect(
+      () => ({
+        newKey: resolve(opts.key),
+        newUrl: "url" in opts && opts.url ? resolve(opts.url!) : null,
+      }),
+      ({ newKey, newUrl }) => {
       if (newKey !== currentKey || newUrl !== currentUrl) {
         // Key or URL changed — update currentKey, re-hydrate cache, rebuild fetcher, refresh
         currentKey = newKey
@@ -112,7 +115,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         lastHash = 0 // reset hash for new key identity
         refresh()
       }
-    })
+      },
+    )
   }
 
   let wsDelivered = false // tracks if WS has actually pushed valid data
@@ -121,8 +125,9 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   const hasWs = !!(opts.ws || opts.wsPath)
   if (hasWs) {
     const wsData = useTideWS()
-    createEffect(() => {
-      const msg = wsData()
+    createEffect(
+      () => wsData(),
+      (msg) => {
       if (!msg) return
       let extracted: T | null = null
       if (opts.wsPath) {
@@ -144,7 +149,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         opts.onSuccess?.(extracted)
         devLog(currentKey, "WS PUSH")
       }
-    })
+      },
+    )
   }
 
   // --- Layer 3: HTTP SWR fetch ---
@@ -226,13 +232,15 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     }
   }
 
-  createEffect(() => {
-    if (opts.enabled?.() === false) {
+  createEffect(
+    () => ({ enabled: opts.enabled?.() !== false, connected: hasWs ? wsConnected() : false }),
+    ({ enabled, connected }) => {
+    if (!enabled) {
       stopPolling()
       return
     }
     if (hasWs) {
-      if (wsConnected() && wsDelivered) {
+      if (connected && wsDelivered) {
         // Only stop polling if WS has actually delivered valid data
         stopPolling()
       } else {
@@ -242,7 +250,8 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       // No WS configured — always poll
       startPolling()
     }
-  })
+    },
+  )
 
   // --- Layer 5: Visibility management ---
   if (opts.pauseOnHidden !== false) {

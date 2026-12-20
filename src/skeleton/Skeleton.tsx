@@ -1,4 +1,4 @@
-import { ParentProps } from "solid-js"
+import type { ParentProps } from "solid-js"
 
 /** Base shimmer wrapper — applies pulse animation to children. */
 export function Skeleton(props: ParentProps<{ class?: string }>) {

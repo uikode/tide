@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.0.0 (2026-12-20)
+
+### Breaking
+
+- **Solid 2 required** — peer dependencies are now `solid-js ^2.0.0` and `@solidjs/web ^2.0.0`. Solid 1 apps stay on `@uikode/tide@1.x`.
+
+### Changed
+
+- Migrated to Solid 2 APIs: `onSettled` (was `onMount`), two-argument `createEffect(compute, apply)`, context-as-component provider, `ownedWrite` signals written from effects, JSX runtime from `@solidjs/web`.
+- Build toolchain: Vite library mode with `@solidjs/vite-plugin` (was tsup + esbuild-plugin-solid); declarations via `tsc`. Published dist layout unchanged (`dist/index.js`, `dist/skeleton/index.js`).
+
+### Added
+
+- Solid 2 runtime tests: `createTide` fetch-on-settled, `TideProvider` + `Skeleton` render (9 tests total).
+
 ## 1.2.0 (2026-06-23)
 
 ### Added
