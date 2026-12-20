@@ -247,3 +247,59 @@ describe("createTide - pollInterval zero & reactive (phase-01)", () => {
     expect(fetcher.mock.calls.length).toBe(before)
   })
 })
+
+describe("createTide — force refresh & invalidateCache (phase-04)", () => {
+  beforeEach(() => sessionStorage.clear())
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  it("refresh(true) inside staleTime bypasses lastFetchAt and fetches immediately", async () => {
+    let count = 0
+    const fetcher = vi.fn(async () => ({ n: ++count }))
+    let tide!: TideResult<{ n: number }>
+    renderHook(() => { tide = createTide({ key: "k-force", fetcher, staleTime: 100_000 }); return tide })
+    await waitFor(() => fetcher.mock.calls.length === 1)
+    await sleep(20) // let initial fetch settle and stamp lastFetchAt
+
+    await tide.refresh() // within staleTime -> skipped
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    await tide.refresh(true) // force=true -> bypasses staleTime
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(tide.data()).toEqual({ n: 2 })
+  })
+
+  it("invalidateCache() clears lastFetchAt so subsequent refresh() fetches inside staleTime", async () => {
+    const { invalidateCache } = await import("./cache")
+    let count = 0
+    const fetcher = vi.fn(async () => ({ n: ++count }))
+    let tide!: TideResult<{ n: number }>
+    renderHook(() => { tide = createTide({ key: "k-inv", fetcher, staleTime: 100_000 }); return tide })
+    await waitFor(() => fetcher.mock.calls.length === 1)
+    await sleep(20) // let initial fetch settle
+
+    invalidateCache("k-inv")
+    await tide.refresh() // lastFetchAt cleared by invalidateCache -> fetches immediately
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(tide.data()).toEqual({ n: 2 })
+  })
+})
+
+describe("createTide — WS poll floor (cache coherence)", () => {
+  beforeEach(() => sessionStorage.clear())
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+  it("keeps polling at pollFloorMs after WS delivery instead of stopping", async () => {
+    const fetcher = vi.fn(async () => ({ n: 0 }))
+    const wrapper = (props: any) => <TideProvider ws={{ url: "ws://test" }}>{props.children}</TideProvider>
+    class MockWS { static instances: MockWS[] = []; readyState = 0; onopen: any = null; onmessage: any = null; onclose: any = null; onerror: any = null; static OPEN = 1; constructor(url: string) { MockWS.instances.push(this) } send() {} close() { this.readyState = 3 } }
+    const origWS = (globalThis as any).WebSocket; (globalThis as any).WebSocket = MockWS
+    try {
+      const { result } = renderHook(() => createTide<{ n: number }>({ key: "ws-floor", fetcher, staleTime: 0, pollInterval: 10, pollFloorMs: 40, ws: (msg: any) => msg?.type === "update" ? msg.data : null }), { wrapper })
+      await waitFor(() => fetcher.mock.calls.length >= 1)
+      const sock = MockWS.instances[0]; sock.onopen?.(); sock.onmessage?.({ data: JSON.stringify({ type: "update", data: { n: 99 } }) })
+      await waitFor(() => result.data()?.n === 99)
+      const afterWs = fetcher.mock.calls.length
+      await waitFor(() => fetcher.mock.calls.length > afterWs, 1000)
+      expect(fetcher.mock.calls.length).toBeGreaterThan(afterWs)
+    } finally { (globalThis as any).WebSocket = origWS }
+  })
+})

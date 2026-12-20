@@ -1,6 +1,6 @@
 import { createSignal, createEffect, onMount, onCleanup } from "solid-js"
 import type { TideOptions, TideFetcherOptions, TideUrlOptions, TideResult, MaybeReactive } from "./types"
-import { readCache, writeCache, cacheAge } from "./cache"
+import { readCache, writeCache, cacheAge, onCacheInvalidate } from "./cache"
 import { deduped, fetchWithRetry, AuthError } from "./retry"
 import { registerPrefetch, unregisterPrefetch } from "./prefetch"
 import { useTideWS, useTideWSConnected } from "./ws"
@@ -54,9 +54,15 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   const staleTime = opts.staleTime ?? 30_000
   const cacheTime = opts.cacheTime ?? 300_000
   const currentPollInterval = () => resolve(opts.pollInterval ?? 10_000)
+  const pollFloorMs = opts.pollFloorMs ?? 60_000
   let activePollMs = 0
   const retries = opts.retries ?? 3
   const persist = opts.persist !== false // default true
+
+  let unsubInvalidate = onCacheInvalidate(currentKey, () => {
+    lastFetchAt = 0
+    lastHash = 0
+  })
 
   // Load from cache synchronously — instant render if available
   if (persist) {
@@ -128,6 +134,11 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         }
         lastHash = 0 // reset hash for new key identity
         lastFetchAt = 0 // new key identity — force first fetch regardless of staleTime
+        unsubInvalidate()
+        unsubInvalidate = onCacheInvalidate(currentKey, () => {
+          lastFetchAt = 0
+          lastHash = 0
+        })
         refresh()
       }
     })
@@ -165,13 +176,12 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   }
 
   // --- Layer 3: HTTP SWR fetch ---
-  async function refresh(): Promise<void> {
+  async function refresh(force = false): Promise<void> {
     if (stopped) return
     if (userPaused) return
     if (opts.enabled?.() === false) return
-    // staleTime rate-limit: skip revalidation while data is still fresh.
-    // Explicit user refresh() (after mutate) bypasses via a separate force path.
-    if (lastFetchAt > 0 && Date.now() - lastFetchAt < staleTime) {
+    // staleTime rate-limit: skip revalidation while data is still fresh unless forced.
+    if (!force && lastFetchAt > 0 && Date.now() - lastFetchAt < staleTime) {
       setStale(false)
       return
     }
@@ -210,6 +220,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       }
 
       setData(() => fresh)
+      lastFetchAt = Date.now()
       setStale(false)
       if (persist) writeCache(currentKey, fresh)
       opts.onSuccess?.(fresh)
@@ -238,6 +249,11 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
 
   // --- Layer 4: Polling fallback (when WS disconnected) ---
   const wsConnected = hasWs ? useTideWSConnected() : () => false
+  const effectivePollInterval = () => {
+    const intervalMs = currentPollInterval()
+    if (intervalMs <= 0) return intervalMs
+    return hasWs && wsConnected() && wsDelivered() && pollFloorMs > 0 ? Math.max(intervalMs, pollFloorMs) : intervalMs
+  }
 
   function startPolling(intervalMs: number) {
     if (intervalMs <= 0 || stopped || userPaused) {
@@ -277,12 +293,9 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       return
     }
     if (hasWs) {
-      if (wsConnected() && wsDelivered()) {
-        // Only stop polling if WS has actually delivered valid data
-        stopPolling()
-      } else {
-        startPolling(intervalMs)
-      }
+      // WS delivery slows polling to the floor, never stops it: mutation
+      // paths without a WS emit must still converge via HTTP.
+      startPolling(effectivePollInterval())
     } else {
       // No WS configured — poll at the current interval (<= 0 disables)
       startPolling(intervalMs)
@@ -300,7 +313,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         if (away > 30_000 && opts.refetchOnFocus !== false) {
           refresh()
         }
-        if (opts.enabled?.() !== false && !(hasWs && wsConnected() && wsDelivered())) startPolling(currentPollInterval())
+        if (opts.enabled?.() !== false) startPolling(effectivePollInterval())
       }
     }
     if (typeof document !== "undefined") {
@@ -347,6 +360,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     stopPolling()
     controller?.abort()
     if (throttleTimer) clearTimeout(throttleTimer)
+    unsubInvalidate()
     unregisterPrefetch(currentKey)
   })
 
@@ -377,6 +391,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   function resume() {
     userPaused = false
     refresh()
+    if (opts.enabled?.() !== false) startPolling(effectivePollInterval())
   }
 
   // --- Prefetch registry ---
