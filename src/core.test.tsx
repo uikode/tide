@@ -303,3 +303,139 @@ describe("createTide — WS poll floor (cache coherence)", () => {
     } finally { (globalThis as any).WebSocket = origWS }
   })
 })
+
+describe("createTide — SWR race-condition, reactive key & enabled guards", () => {
+  beforeEach(() => sessionStorage.clear())
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  it("discards stale out-of-order response when reactive key switches mid-flight", async () => {
+    const { createSignal } = await import("solid-js")
+    const [key, setKey] = createSignal("card-A")
+    let resolveA!: (v: { id: string; score: number }) => void
+    const fetcher = vi.fn(async () => {
+      const k = key()
+      if (k === "card-A") {
+        return new Promise<{ id: string; score: number }>((res) => { resolveA = res })
+      }
+      return { id: "card-B", score: 98 }
+    })
+
+    let tide!: TideResult<{ id: string; score: number }>
+    renderHook(() => {
+      tide = createTide({ key, fetcher, persist: false, staleTime: 0, pollInterval: 0 })
+      return tide
+    })
+
+    await waitFor(() => typeof resolveA === "function")
+    // Switch key while card-A fetch is still in-flight
+    setKey("card-B")
+    await waitFor(() => tide.data()?.id === "card-B")
+    expect(tide.data()).toEqual({ id: "card-B", score: 98 })
+
+    // Now resolve the stale card-A promise — must NOT overwrite card-B!
+    resolveA({ id: "card-A", score: 90 })
+    await sleep(30)
+    expect(tide.data()).toEqual({ id: "card-B", score: 98 })
+  })
+
+  it("resets stale data on reactive key change even when persist is false", async () => {
+    const { createSignal } = await import("solid-js")
+    const [key, setKey] = createSignal("k-1")
+    let resolveSecond!: (v: { id: string }) => void
+    const fetcher = vi.fn(async () => {
+      if (key() === "k-1") return { id: "first" }
+      return new Promise<{ id: string }>((res) => { resolveSecond = res })
+    })
+
+    let tide!: TideResult<{ id: string }>
+    renderHook(() => {
+      tide = createTide({ key, fetcher, persist: false, staleTime: 0, pollInterval: 0 })
+      return tide
+    })
+
+    await waitFor(() => tide.data()?.id === "first")
+    setKey("k-2")
+    // Must immediately clear previous key's data rather than showing stale "first"
+    expect(tide.data()).toBeNull()
+    expect(tide.loading()).toBe(true)
+
+    resolveSecond({ id: "second" })
+    await waitFor(() => tide.data()?.id === "second")
+    expect(tide.loading()).toBe(false)
+  })
+
+  it("auto-fetches immediately when enabled transitions from false to true", async () => {
+    const { createSignal } = await import("solid-js")
+    const [enabled, setEnabled] = createSignal(false)
+    const fetcher = vi.fn(async () => ({ ok: true }))
+
+    let tide!: TideResult<{ ok: boolean }>
+    renderHook(() => {
+      tide = createTide({ key: "k-enable-flip", fetcher, enabled, staleTime: 0, pollInterval: 0, persist: false })
+      return tide
+    })
+
+    await sleep(40)
+    expect(fetcher).toHaveBeenCalledTimes(0)
+
+    setEnabled(true)
+    await waitFor(() => tide.data()?.ok === true)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(tide.data()).toEqual({ ok: true })
+  })
+
+  it("throttledCacheWrite persists the latest WS push rather than the first within 500ms", async () => {
+    const { readCache } = await import("./cache")
+    const fetcher = vi.fn(async () => ({ score: 80 }))
+    const wrapper = (props: any) => <TideProvider ws={{ url: "ws://test" }}>{props.children}</TideProvider>
+    class MockWS { static instances: MockWS[] = []; readyState = 0; onopen: any = null; onmessage: any = null; onclose: any = null; onerror: any = null; static OPEN = 1; constructor(url: string) { MockWS.instances.push(this) } send() {} close() { this.readyState = 3 } }
+    const origWS = (globalThis as any).WebSocket; (globalThis as any).WebSocket = MockWS
+    try {
+      const { result } = renderHook(
+        () => createTide<{ score: number }>({
+          key: "ws-latest-cache",
+          fetcher,
+          staleTime: 100_000,
+          pollInterval: 0,
+          ws: (msg: any) => (msg?.type === "score" ? msg.data : null),
+        }),
+        { wrapper },
+      )
+      await waitFor(() => fetcher.mock.calls.length === 1)
+      const sock = MockWS.instances[0]
+      sock.onopen?.()
+      sock.onmessage?.({ data: JSON.stringify({ type: "score", data: { score: 90 } }) })
+      sock.onmessage?.({ data: JSON.stringify({ type: "score", data: { score: 98 } }) })
+
+      await waitFor(() => result.data()?.score === 98)
+      await sleep(600) // wait for 500ms throttled cache flush
+      expect(readCache<{ score: number }>("ws-latest-cache")).toEqual({ score: 98 })
+    } finally {
+      (globalThis as any).WebSocket = origWS
+    }
+  })
+
+  it("joins concurrent non-forced refresh() calls for the same key instead of self-aborting", async () => {
+    const fetcher = vi.fn(async (opts?: { signal?: AbortSignal }) => {
+      await sleep(25)
+      if (opts?.signal?.aborted) {
+        const err = new Error("Aborted")
+        err.name = "AbortError"
+        throw err
+      }
+      return { value: 42 }
+    })
+
+    let tide!: TideResult<{ value: number }>
+    renderHook(() => {
+      tide = createTide({ key: "k-concurrent-join", fetcher, staleTime: 0, pollInterval: 0, persist: false })
+      return tide
+    })
+
+    // Immediately fire a second refresh() in the same tick as mount
+    await Promise.all([tide.refresh(), tide.refresh()])
+    await waitFor(() => tide.data()?.value === 42)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(tide.data()).toEqual({ value: 42 })
+  })
+})
