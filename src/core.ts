@@ -1,7 +1,7 @@
 import { createSignal, createEffect, onSettled, onCleanup } from "solid-js"
 import type { TideOptions, TideFetcherOptions, TideUrlOptions, TideResult, MaybeReactive } from "./types"
-import { readCache, writeCache } from "./cache"
-import { deduped, fetchWithRetry, AuthError } from "./retry"
+import { readCache, writeCache, cacheAge, onCacheInvalidate } from "./cache"
+import { deduped, clearInflight, fetchWithRetry, AuthError } from "./retry"
 import { registerPrefetch, unregisterPrefetch } from "./prefetch"
 import { useTideWS, useTideWSConnected } from "./ws"
 import { devLog } from "./devlog"
@@ -19,7 +19,7 @@ function getByPath(obj: any, path: string): any {
 }
 
 /**
- * createTide — WebSocket-first, stale-while-revalidate data primitive for SolidJS.
+ * createTide — WebSocket-first, stale-while-revalidate data primitive for SolidJS 2.
  *
  * 5-layer data flow:
  * 1. sessionStorage cache → instant render (0ms)
@@ -35,22 +35,35 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   const [loading, setLoading] = createSignal(true, { ownedWrite: true })
   const [refreshing, setRefreshing] = createSignal(false, { ownedWrite: true })
   const [stale, setStale] = createSignal(false, { ownedWrite: true })
-  const [error, setError] = createSignal<string | null>(null)
+  const [error, setError] = createSignal<string | null>(null, { ownedWrite: true })
+  const [wsDelivered, setWsDelivered] = createSignal(false, { ownedWrite: true })
 
   let controller: AbortController | null = null
+  let inflightKey: string | null = null
+  let inflightPromise: Promise<void> | null = null
+  let fetchSeq = 0 // monotonic counter — guards against stale out-of-order responses
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let activePollMs = 0
   let hiddenAt = 0
   let throttleTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingCacheWrite: { key: string; value: T } | null = null
   let stopped = false // set on auth failure — prevents restart
   let lastHash = 0
   let userPaused = false // set by pause() — prevents polling overwrite during mutations
+  let lastFetchAt = 0 // ms of last successful fetch/WS push — drives staleTime rate-limit
 
   let currentKey = resolve(opts.key)
   const staleTime = opts.staleTime ?? 30_000
   const cacheTime = opts.cacheTime ?? 300_000
-  const pollInterval = opts.pollInterval ?? 10_000
+  const currentPollInterval = () => resolve(opts.pollInterval ?? 10_000)
+  const pollFloorMs = opts.pollFloorMs ?? 60_000
   const retries = opts.retries ?? 3
   const persist = opts.persist !== false // default true
+
+  let unsubInvalidate = onCacheInvalidate(currentKey, () => {
+    lastFetchAt = 0
+    lastHash = 0
+  })
 
   // Resolve fetcher: url shorthand → createUrlFetcher, else opts.fetcher
   let currentUrl = "url" in opts && opts.url ? resolve(opts.url!) : null
@@ -70,6 +83,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       setStale(true)
       setLoading(false)
       if (opts.hashCompare) lastHash = contentHash(cached)
+      lastFetchAt = Date.now() - cacheAge(currentKey)
       devLog(currentKey, "CACHE HIT")
     } else {
       devLog(currentKey, "CACHE MISS")
@@ -90,36 +104,59 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         newUrl: "url" in opts && opts.url ? resolve(opts.url!) : null,
       }),
       ({ newKey, newUrl }) => {
-      if (newKey !== currentKey || newUrl !== currentUrl) {
-        // Key or URL changed — update currentKey, re-hydrate cache, rebuild fetcher, refresh
-        currentKey = newKey
-        if (newUrl && newUrl !== currentUrl) {
-          currentUrl = newUrl
-          fetcher = createUrlFetcher<T>(currentUrl, {
-            transform: (opts as TideUrlOptions<T>).transform,
-            etag: (opts as TideUrlOptions<T>).etag,
-            key: currentKey,
-          })
-        }
-        // Hydrate cache for new key
-        if (persist) {
-          const cached = readCache<T>(currentKey, cacheTime)
-          if (cached !== null) {
-            setData(() => cached)
-            setStale(true)
+        if (newKey !== currentKey || newUrl !== currentUrl) {
+          const prevKey = currentKey
+          controller?.abort()
+          controller = null
+          inflightKey = null
+          inflightPromise = null
+          clearInflight(prevKey)
+          fetchSeq++
+          if (throttleTimer) {
+            clearTimeout(throttleTimer)
+            throttleTimer = null
+          }
+          pendingCacheWrite = null
+
+          currentKey = newKey
+          if (newUrl && newUrl !== currentUrl) {
+            currentUrl = newUrl
+            fetcher = createUrlFetcher<T>(currentUrl, {
+              transform: (opts as TideUrlOptions<T>).transform,
+              etag: (opts as TideUrlOptions<T>).etag,
+              key: currentKey,
+            })
+          }
+          if (persist) {
+            const cached = readCache<T>(currentKey, cacheTime)
+            if (cached !== null) {
+              setData(() => cached)
+              setStale(true)
+              setLoading(false)
+            } else {
+              setData(() => null)
+              setStale(false)
+              setLoading(true)
+            }
           } else {
             setData(() => null)
+            setStale(false)
             setLoading(true)
           }
+          lastHash = 0
+          lastFetchAt = 0
+          unsubInvalidate()
+          unsubInvalidate = onCacheInvalidate(currentKey, () => {
+            lastFetchAt = 0
+            lastHash = 0
+          })
+          unregisterPrefetch(prevKey)
+          registerPrefetch(currentKey, () => { refresh() })
+          refresh(true)
         }
-        lastHash = 0 // reset hash for new key identity
-        refresh()
-      }
       },
     )
   }
-
-  let wsDelivered = false // tracks if WS has actually pushed valid data
 
   // --- Layer 2: WebSocket push ---
   const hasWs = !!(opts.ws || opts.wsPath)
@@ -128,101 +165,146 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     createEffect(
       () => wsData(),
       (msg) => {
-      if (!msg) return
-      let extracted: T | null = null
-      if (opts.wsPath) {
-        extracted = getByPath(msg, opts.wsPath)
-      } else if (opts.ws) {
-        extracted = opts.ws(msg)
-      }
-      if (extracted !== null) {
-        if (opts.hashCompare) {
-          const newHash = contentHash(extracted)
-          if (newHash === lastHash) return // skip identical
-          lastHash = newHash
+        if (!msg) return
+        if (opts.enabled?.() === false) return
+        let extracted: T | null = null
+        if (opts.wsPath) {
+          extracted = getByPath(msg, opts.wsPath)
+        } else if (opts.ws) {
+          extracted = opts.ws(msg)
         }
-        setData(() => extracted)
-        setStale(false)
-        setLoading(false)
-        wsDelivered = true
-        throttledCacheWrite(extracted)
-        opts.onSuccess?.(extracted)
-        devLog(currentKey, "WS PUSH")
-      }
+        if (extracted !== null) {
+          if (opts.hashCompare) {
+            const newHash = contentHash(extracted)
+            if (newHash === lastHash) return
+            lastHash = newHash
+          }
+          setData(() => extracted)
+          setStale(false)
+          setLoading(false)
+          setWsDelivered(true)
+          lastFetchAt = Date.now()
+          throttledCacheWrite(extracted)
+          opts.onSuccess?.(extracted)
+          devLog(currentKey, "WS PUSH")
+        }
       },
     )
   }
 
   // --- Layer 3: HTTP SWR fetch ---
-  async function refresh(): Promise<void> {
+  async function refresh(force = false): Promise<void> {
     if (stopped) return
     if (userPaused) return
     if (opts.enabled?.() === false) return
-    controller?.abort()
+    if (!force && lastFetchAt > 0 && Date.now() - lastFetchAt < staleTime) {
+      setStale(false)
+      return
+    }
+    if (!force && opts.dedupe !== false && inflightPromise && inflightKey === currentKey) {
+      return inflightPromise
+    }
+    const fetchKey = currentKey
+    if (controller) {
+      controller.abort()
+      clearInflight(inflightKey ?? fetchKey)
+    }
+    if (force) {
+      clearInflight(fetchKey)
+    }
     controller = new AbortController()
+    const myController = controller
+    const seq = ++fetchSeq
+    inflightKey = fetchKey
     setRefreshing(true)
     setError(null)
 
-    const doFetch = () => fetchWithRetry(fetcher, retries, controller!.signal)
+    const doFetch = () => fetchWithRetry(fetcher, retries, myController.signal)
     const fetchFn = opts.dedupe !== false
-      ? () => deduped(currentKey, doFetch)
+      ? () => deduped(fetchKey, doFetch)
       : doFetch
 
-    try {
-      const start = Date.now()
-      const fresh = await fetchFn()
+    const run = (async () => {
+      try {
+        const start = Date.now()
+        const fresh = await fetchFn()
 
-      // Handle 304 Not Modified (ETag hit)
-      if ((fresh as unknown) === NOT_MODIFIED) {
-        setStale(false)
-        devLog(currentKey, "304 NOT MODIFIED")
-        return
-      }
+        if (seq !== fetchSeq || fetchKey !== currentKey) return
 
-      // hashCompare: skip update if data identical
-      if (opts.hashCompare) {
-        const newHash = contentHash(fresh)
-        if (newHash === lastHash) {
+        if ((fresh as unknown) === NOT_MODIFIED) {
+          lastFetchAt = Date.now()
           setStale(false)
-          devLog(currentKey, "HASH MATCH — skip update")
+          devLog(fetchKey, "304 NOT MODIFIED")
           return
         }
-        lastHash = newHash
-      }
 
-      setData(() => fresh)
-      setStale(false)
-      if (persist) writeCache(currentKey, fresh)
-      opts.onSuccess?.(fresh)
-      devLog(currentKey, "FETCH OK", { ms: Date.now() - start })
-    } catch (e: any) {
-      if (e?.name !== "AbortError") {
-        if (e?.name === "AuthError") {
-          // 401 — stop everything, redirect to login
-          stopped = true
-          stopPolling()
-          controller = null
-          if (typeof window !== "undefined" && !window.location.pathname.includes("/login")) {
-            window.location.href = "/login"
+        if (opts.hashCompare) {
+          const newHash = contentHash(fresh)
+          if (newHash === lastHash) {
+            lastFetchAt = Date.now()
+            setStale(false)
+            devLog(fetchKey, "HASH MATCH — skip update")
+            return
           }
-          return
+          lastHash = newHash
         }
-        setError(e?.message ?? "fetch failed")
-        opts.onError?.(e)
-        devLog(currentKey, "FETCH ERROR", e?.message)
+
+        setData(() => fresh)
+        lastFetchAt = Date.now()
+        setStale(false)
+        if (persist) writeCache(fetchKey, fresh)
+        opts.onSuccess?.(fresh)
+        devLog(fetchKey, "FETCH OK", { ms: Date.now() - start })
+      } catch (e: any) {
+        if (seq !== fetchSeq || fetchKey !== currentKey) return
+        if (e?.name !== "AbortError") {
+          if (e?.name === "AuthError") {
+            stopped = true
+            stopPolling()
+            controller = null
+            if (typeof window !== "undefined" && !window.location.pathname.includes("/login")) {
+              window.location.href = "/login"
+            }
+            return
+          }
+          setError(e?.message ?? "fetch failed")
+          opts.onError?.(e)
+          devLog(fetchKey, "FETCH ERROR", e?.message)
+        }
+      } finally {
+        if (seq === fetchSeq) {
+          controller = null
+          inflightKey = null
+          inflightPromise = null
+          setRefreshing(false)
+          setLoading(false)
+        }
       }
-    } finally {
-      setRefreshing(false)
-      setLoading(false)
-    }
+    })()
+
+    inflightPromise = run
+    return run
   }
 
-  // --- Layer 4: Polling fallback (when WS disconnected) ---
+  // --- Layer 4: Polling fallback (with pollFloorMs after WS delivery) ---
   const wsConnected = hasWs ? useTideWSConnected() : () => false
+  const effectivePollInterval = () => {
+    const intervalMs = currentPollInterval()
+    if (intervalMs <= 0) return intervalMs
+    return hasWs && wsConnected() && wsDelivered() && pollFloorMs > 0
+      ? Math.max(intervalMs, pollFloorMs)
+      : intervalMs
+  }
 
-  function startPolling() {
-    if (pollTimer || stopped || userPaused) return
-    pollTimer = setInterval(refresh, pollInterval)
+  function startPolling(intervalMs: number) {
+    if (intervalMs <= 0 || stopped || userPaused) {
+      stopPolling()
+      return
+    }
+    if (pollTimer && activePollMs === intervalMs) return
+    stopPolling()
+    activePollMs = intervalMs
+    pollTimer = setInterval(refresh, intervalMs)
   }
 
   function stopPolling() {
@@ -230,30 +312,42 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
       clearInterval(pollTimer)
       pollTimer = null
     }
+    activePollMs = 0
   }
 
+  let wasConnected = false
   createEffect(
-    () => ({ enabled: opts.enabled?.() !== false, connected: hasWs ? wsConnected() : false }),
-    ({ enabled, connected }) => {
-    if (!enabled) {
-      stopPolling()
-      return
-    }
-    if (hasWs) {
-      if (connected && wsDelivered) {
-        // Only stop polling if WS has actually delivered valid data
-        stopPolling()
-      } else {
-        startPolling()
+    () => wsConnected(),
+    (now) => {
+      if (wasConnected && !now) {
+        setWsDelivered(false)
       }
-    } else {
-      // No WS configured — always poll
-      startPolling()
-    }
+      wasConnected = now
     },
   )
 
-  // --- Layer 5: Visibility management ---
+  let wasEnabled = opts.enabled ? opts.enabled() : true
+  createEffect(
+    () => ({
+      enabled: opts.enabled ? opts.enabled() : true,
+      intervalMs: currentPollInterval(),
+      effMs: effectivePollInterval(),
+    }),
+    ({ enabled, intervalMs, effMs }) => {
+      if (!enabled) {
+        wasEnabled = false
+        stopPolling()
+        return
+      }
+      if (!wasEnabled) {
+        wasEnabled = true
+        refresh()
+      }
+      startPolling(hasWs ? effMs : intervalMs)
+    },
+  )
+
+  // --- Layer 5: Visibility / network management ---
   if (opts.pauseOnHidden !== false) {
     const handleVisibility = () => {
       if (document.hidden) {
@@ -264,7 +358,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
         if (away > 30_000 && opts.refetchOnFocus !== false) {
           refresh()
         }
-        if (!wsConnected()) startPolling()
+        if (opts.enabled?.() !== false) startPolling(effectivePollInterval())
       }
     }
     if (typeof document !== "undefined") {
@@ -273,20 +367,55 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
     }
   }
 
+  if (opts.refetchOnReconnect !== false) {
+    const onOnline = () => {
+      if (typeof document !== "undefined" && document.hidden) return
+      refresh()
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline)
+      onCleanup(() => window.removeEventListener("online", onOnline))
+    }
+  }
+
+  if (opts.refetchOnFocus !== false) {
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
+    const onFocus = () => {
+      if (focusTimer) return
+      focusTimer = setTimeout(() => {
+        focusTimer = null
+        if (typeof document !== "undefined" && document.hidden) return
+        refresh()
+      }, 500)
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus)
+      onCleanup(() => {
+        window.removeEventListener("focus", onFocus)
+        if (focusTimer) clearTimeout(focusTimer)
+      })
+    }
+  }
+
   // --- Cleanup ---
   onCleanup(() => {
     stopPolling()
     controller?.abort()
     if (throttleTimer) clearTimeout(throttleTimer)
+    unsubInvalidate()
     unregisterPrefetch(currentKey)
   })
 
-  // --- Throttled cache write (prevent spam on rapid WS pushes) ---
+  // --- Throttled cache write (always persist latest value) ---
   function throttledCacheWrite(value: T) {
     if (!persist) return
-    if (throttleTimer) return // already scheduled
+    pendingCacheWrite = { key: currentKey, value }
+    if (throttleTimer) return
     throttleTimer = setTimeout(() => {
-      writeCache(currentKey, value)
+      if (pendingCacheWrite && pendingCacheWrite.key === currentKey) {
+        writeCache(pendingCacheWrite.key, pendingCacheWrite.value)
+      }
+      pendingCacheWrite = null
       throttleTimer = null
     }, 500)
   }
@@ -308,6 +437,7 @@ export function createTide<T>(opts: TideOptions<T>): TideResult<T> {
   function resume() {
     userPaused = false
     refresh()
+    if (opts.enabled?.() !== false) startPolling(effectivePollInterval())
   }
 
   // --- Prefetch registry ---

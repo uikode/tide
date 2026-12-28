@@ -15,8 +15,10 @@ interface TideBaseOptions<T> {
   staleTime?: number
   /** Ms before cache evicted entirely (default: 300000) */
   cacheTime?: number
-  /** Ms between HTTP polls when WS disconnected (default: 10000) */
-  pollInterval?: number
+  /** Ms between HTTP polls when WS disconnected (default: 10000). Reactive or static. */
+  pollInterval?: MaybeReactive<number>
+  /** Slowest poll cadence kept after a WS delivery (default: 60000; 0 disables floor). */
+  pollFloorMs?: number
   /** Fetch retry count on failure (default: 3) */
   retries?: number
   /** Refetch after 30s+ tab away (default: true) */
@@ -73,8 +75,8 @@ export interface TideResult<T> {
   stale: Accessor<boolean>
   /** Last error message */
   error: Accessor<string | null>
-  /** Force immediate refresh */
-  refresh: () => Promise<void>
+  /** Refresh data (pass force = true to bypass staleTime rate-limit) */
+  refresh: (force?: boolean) => Promise<void>
   /** Optimistic update — reverts on next fetch if server disagrees */
   mutate: (fn: (prev: T | null) => T) => void
   /** Pause polling and abort inflight requests — prevents overwrite during mutations */
@@ -96,7 +98,7 @@ export interface TideProviderProps {
   /** WebSocket configuration */
   ws?: TideWSConfig
   /** Default options for all createTide instances */
-  defaults?: Partial<Pick<TideBaseOptions<any>, "staleTime" | "cacheTime" | "pollInterval" | "retries" | "refetchOnFocus" | "pauseOnHidden" | "dedupe" | "persist">>
+  defaults?: Partial<Pick<TideBaseOptions<any>, "staleTime" | "cacheTime" | "pollInterval" | "pollFloorMs" | "retries" | "refetchOnFocus" | "pauseOnHidden" | "dedupe" | "persist">>
   /** WS reconnect backoff config. Set false to disable (fixed 3s = v1.0). */
   reconnect?: { baseMs?: number; maxMs?: number } | false
   /** WS heartbeat interval ms (default 25000). Set false to disable. */

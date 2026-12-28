@@ -3,9 +3,16 @@ const inflight = new Map<string, Promise<any>>()
 /** Deduplicate: if same key already in-flight, return existing promise. */
 export function deduped<T>(key: string, fn: () => Promise<T>): Promise<T> {
   if (inflight.has(key)) return inflight.get(key)! as Promise<T>
-  const p = fn().finally(() => inflight.delete(key))
+  const p = fn().finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key)
+  })
   inflight.set(key, p)
   return p
+}
+
+/** Evict an in-flight dedupe entry (used before force-aborting a prior fetch). */
+export function clearInflight(key: string): void {
+  inflight.delete(key)
 }
 
 /** Non-retryable error (e.g. 401 auth failure). */
