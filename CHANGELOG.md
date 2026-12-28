@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1 (2026-12-28)
+### Fixed
+- **Guard SWR race conditions** — Prevents stale fetch results from overwriting newer data during reactive key resets, enabled toggles, and concurrent duplicate requests.
+- **Keep poll floor after WebSocket delivery** — Maintains the configured minimum polling interval after a WebSocket update instead of letting it collapse.
+- **Support reactive and non-positive poll intervals** — Handles reactive poll interval changes and non-positive values, and gates visibility-based polling resume on the enabled flag.
+
 ## 1.2.0 (2026-06-23)
 
 ### Added
