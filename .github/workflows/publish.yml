@@ -52,4 +52,6 @@ jobs:
       - name: Publish to npm (OIDC Trusted Publishing)
         env:
           DIST_TAG: ${{ inputs.dist_tag || 'next' }}
-        run: npm publish --access public --provenance --tag "$DIST_TAG"
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --access public --provenance --tag "$DIST_TAG"

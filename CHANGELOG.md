@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.1 (2026-12-29)
+
+### Fixed
+
+- **SWR race-condition guards** — Tracks monotonic fetch sequence and active key so out-of-order responses after reactive key switches cannot overwrite newer data or leak into the new cache entry (`b46c511`).
+- **Concurrent dedupe & `enabled` transitions** — Joins concurrent non-forced `refresh()` calls instead of self-aborting, clears stale inflight entries before forced/key-switch refreshes, auto-fetches when `enabled` flips `false -> true`, and persists the latest value inside `throttledCacheWrite`.
+- **Poll floor & reactive intervals** — Keeps `pollFloorMs` active after WebSocket delivery so non-WS mutations still converge, supports reactive/non-positive `pollInterval`, and gates visibility resume on `enabled`.
+
+### CI
+
+- Switched `publish.yml` to npm OIDC Trusted Publishing on Node 24 (`actions/checkout@v6`, `actions/setup-node@v6`, no `NPM_TOKEN`), defaulting to the `next` dist-tag for Solid 2 (`e2e4827`).
+
 ## 2.0.0 (2026-12-20)
 
 ### Breaking
